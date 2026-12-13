@@ -1,0 +1,65 @@
+{
+  "name": "ai33-node",
+  "version": "0.1.0",
+  "description": "Unofficial Node.js and TypeScript client for the ai33.pro API: text to speech, voices, cloning, dialogue, sound effects, dubbing and more, with task polling and rate-limit handling built in.",
+  "keywords": [
+    "ai33",
+    "ai33.pro",
+    "tts",
+    "text-to-speech",
+    "elevenlabs",
+    "minimax",
+    "voice",
+    "voice-cloning",
+    "speech-to-text",
+    "dubbing",
+    "sdk"
+  ],
+  "author": "Rishi Kubba (https://rishikubba.in)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RishiKubba/ai33-node.git"
+  },
+  "homepage": "https://github.com/RishiKubba/ai33-node#readme",
+  "bugs": {
+    "url": "https://github.com/RishiKubba/ai33-node/issues"
+  },
+  "type": "module",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "tsup": "^8.3.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.1.0"
+  }
+}
