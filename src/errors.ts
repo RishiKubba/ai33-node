@@ -27,6 +27,14 @@ export class Ai33Error extends Error {
   get isBusy(): boolean {
     return this.status === 429 || (this.status === 503 && (this.code === 'server_busy' || !this.code));
   }
+
+  /**
+   * The request may work if asked again: busy, a 5xx, a timeout or no
+   * connection. Used while polling, where asking again is always safe.
+   */
+  get isTransient(): boolean {
+    return this.isBusy || this.status >= 500 || this.code === 'timeout' || this.code === 'network_error';
+  }
 }
 
 /** A task was accepted but finished with status `error`. */

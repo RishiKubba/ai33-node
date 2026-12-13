@@ -96,12 +96,16 @@ function rateLimitOf(response: Response): RateLimit | undefined {
   return { remaining, limit, scope: response.headers.get('x-ratelimit-scope') ?? undefined };
 }
 
+const MAX_MESSAGE_LENGTH = 300;
+
 function toError(response: Response, body: any): Ai33Error {
-  const message =
+  const raw =
     (typeof body?.message === 'string' && body.message) ||
     (typeof body?.error === 'string' && body.error) ||
     (typeof body?.detail === 'string' && body.detail) ||
     `ai33.pro request failed with status ${response.status}`;
+  // An HTML error page from a proxy would otherwise become a huge message.
+  const message = raw.length > MAX_MESSAGE_LENGTH ? `${raw.slice(0, MAX_MESSAGE_LENGTH)}…` : raw;
   return new Ai33Error(message, {
     status: response.status,
     code: typeof body?.code === 'string' ? body.code : undefined,

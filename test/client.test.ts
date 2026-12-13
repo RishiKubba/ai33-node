@@ -237,3 +237,122 @@ describe('other features', () => {
     expect(JSON.parse(String(calls[0].body))).toEqual({ task_ids: ['a', 'b'] });
   });
 });
+
+describe('real-world ai33.pro behaviour', () => {
+  const t = (status: string, extra: Record<string, unknown> = {}) => ({
+    body: { id: 'task-1', status, error_message: null, ...extra },
+  });
+
+  it('keeps polling through 5xx answers ("task polling temporarily busy")', async () => {
+    const { ai33, calls } = client([
+      { status: 500, body: { message: 'Task polling temporarily busy' } },
+      { status: 502, body: '<html>Bad gateway</html>' },
+      t('done', { metadata: { audio_url: 'u' } }),
+    ]);
+    const task = await ai33.tasks.wait('task-1', { pollIntervalMs: 1 });
+    expect(task.status).toBe('done');
+    expect(calls).toHaveLength(3);
+  }, 15_000);
+
+  it('keeps polling through a dropped connection', async () => {
+    const { ai33 } = client([new TypeError('fetch failed'), t('done')]);
+    await expect(ai33.tasks.wait('task-1', { pollIntervalMs: 1 })).resolves.toMatchObject({ status: 'done' });
+  }, 10_000);
+
+  it('still fails at once on a 4xx while polling', async () => {
+    const { ai33, calls } = client([{ status: 404, body: { message: 'Task not found' } }]);
+    await expect(ai33.tasks.wait('task-1')).rejects.toMatchObject({ status: 404 });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('gives the last failed check as the cause of a timeout', async () => {
+    const { ai33 } = client(Array.from({ length: 10 }, () => ({ status: 503, body: { code: 'server_busy' } })));
+    const err = await ai33.tasks.wait('task-1', { waitTimeoutMs: 1500 }).catch((e) => e);
+    expect(err).toBeInstanceOf(Ai33TimeoutError);
+    expect(err.cause).toBeInstanceOf(Ai33Error);
+  }, 10_000);
+
+  it('reads tasks wrapped in data', async () => {
+    const { ai33 } = client([
+      { body: { success: true, data: { id: 'task-1', status: 'done', error_message: null, metadata: { audio_url: 'w' } } } },
+      { body: { success: true, data: { id: 'task-1', status: 'doing', error_message: null } } },
+    ]);
+    const task = await ai33.tasks.wait('task-1');
+    expect(task.metadata).toEqual({ audio_url: 'w' });
+    expect((await ai33.tasks.get('task-1')).status).toBe('doing');
+  });
+
+  it('reads a task_id wrapped in data', async () => {
+    const { ai33 } = client([{ body: { success: true, data: { task_id: 'inner-1' } } }]);
+    await expect(ai33.textToSpeech.create({ text: 'x', voiceId: 'y' })).resolves.toMatchObject({ taskId: 'inner-1' });
+  });
+
+  it('treats failed and cancelled as task failures', async () => {
+    for (const status of ['failed', 'cancelled']) {
+      const { ai33 } = client([t(status)]);
+      await expect(ai33.tasks.wait('task-1')).rejects.toBeInstanceOf(Ai33TaskError);
+    }
+  });
+
+  it('shortens a huge error page', async () => {
+    const { ai33 } = client([{ status: 400, body: { message: 'x'.repeat(5000) } }]);
+    const err = await ai33.credits().catch((e) => e);
+    expect(err.message.length).toBeLessThanOrEqual(301);
+  });
+
+  it('times out a request that hangs', async () => {
+    const hanging = ((_: unknown, init: RequestInit) =>
+      new Promise((_, reject) => init.signal!.addEventListener('abort', () => reject(init.signal!.reason)))) as typeof fetch;
+    const ai33 = new Ai33({ apiKey: 'k', fetch: hanging, timeoutMs: 30 });
+    await expect(ai33.credits()).rejects.toMatchObject({ name: 'Ai33Error', code: 'timeout' });
+  });
+
+  it('stops retrying when the caller aborts', async () => {
+    const busy = { status: 429, body: {}, headers: { 'retry-after': '5' } };
+    const { fetchImpl } = fakeFetch([busy, busy, busy, busy]);
+    const ai33 = new Ai33({ apiKey: 'k', fetch: fetchImpl, retry: { maxDelayMs: 5000, jitterMs: 0 } });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new Error('cancelled by user')), 30);
+    await expect(ai33.credits({ signal: controller.signal })).rejects.toThrow('cancelled by user');
+  });
+
+  it('download does nothing when already aborted', async () => {
+    const { ai33, calls } = client([]);
+    const controller = new AbortController();
+    controller.abort(new Error('nope'));
+    await expect(ai33.download('https://cdn/a.mp3', { signal: controller.signal })).rejects.toThrow('nope');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('download returns the bytes and fails on a bad status', async () => {
+    const { ai33 } = client([{ body: 'abc' }, { status: 404 }]);
+    const bytes = await ai33.download('https://cdn/a.mp3');
+    expect(new TextDecoder().decode(bytes)).toBe('"abc"');
+    await expect(ai33.download('https://cdn/b.mp3')).rejects.toMatchObject({ status: 404 });
+  });
+});
+
+describe('result links', () => {
+  it('sound effects use metadata.audio_url (what the live API sends)', async () => {
+    const { ai33 } = client([
+      { body: { success: true, task_id: 'task-1' } },
+      { body: { id: 'task-1', status: 'done', error_message: null, metadata: { audio_url: 'https://cdn/sfx.mp3' } } },
+    ]);
+    const result = await ai33.soundEffects.generate({ text: 'click', durationSeconds: 1, firstCheckDelayMs: 0 });
+    expect(result.audioUrl).toBe('https://cdn/sfx.mp3');
+  });
+
+  it('voice isolate finds output_uri at the top level', async () => {
+    const { ai33 } = client([
+      { body: { success: true, task_id: 'task-1' } },
+      { body: { id: 'task-1', status: 'done', error_message: null, output_uri: 'https://cdn/iso.mp3' } },
+    ]);
+    const result = await ai33.voiceIsolate.generate({ file: new Blob([new Uint8Array([1])]), firstCheckDelayMs: 0 });
+    expect(result.audioUrl).toBe('https://cdn/iso.mp3');
+  });
+
+  it('download wraps a network failure', async () => {
+    const { ai33 } = client([new TypeError('fetch failed')]);
+    await expect(ai33.download('https://cdn/a.mp3')).rejects.toMatchObject({ name: 'Ai33Error', code: 'network_error' });
+  });
+});

@@ -58,7 +58,8 @@ export interface FinishedAudio<M = AudioMetadata> extends FinishedTask<M> {
 
 // A speech task is never ready in under about 4.5 s, so the first checks are
 // spaced out; after that a short interval picks up the result quickly.
-const FIRST_POLL_DELAYS_MS = [1500, 1000];
+const FIRST_POLL_DELAYS_MS = [1000];
+const FIRST_CHECK_MS = 1500;
 const DEFAULT_POLL_INTERVAL_MS = 1000;
 const SPEECH_POLL_INTERVAL_MS = 500;
 const BUSY_POLL_DELAY_MS = 1000;
@@ -86,8 +87,18 @@ function appendFields(form: FormData, fields: Record<string, string | number | b
   }
 }
 
+/** Task answers sometimes come wrapped as `{ success, data: task }`. */
+function unwrapTask<T>(body: any): T {
+  const inner = body?.data;
+  return (inner && typeof inner === 'object' && !Array.isArray(inner) && 'status' in inner && !('status' in body)
+    ? inner
+    : body) as T;
+}
+
+const FAILED_STATUSES = new Set(['error', 'failed', 'cancelled', 'canceled']);
+
 function toCreated(body: any): CreatedTask {
-  const taskId = body?.task_id;
+  const taskId = body?.task_id ?? body?.data?.task_id;
   if (typeof taskId !== 'string' || !taskId) {
     throw new Ai33Error('ai33.pro did not return a task_id', { status: 200, body });
   }
@@ -95,11 +106,17 @@ function toCreated(body: any): CreatedTask {
   return { taskId, remainingCredits: Number.isFinite(remaining) ? remaining : undefined };
 }
 
-function requireUrl(url: unknown, taskId: string, what: string): string {
-  if (typeof url !== 'string' || !url) {
-    throw new Ai33Error(`ai33.pro task ${taskId} finished without ${what}`, { status: 200 });
+/**
+ * The finished file's link. ai33.pro does not use one field name for every
+ * task type (sound effects answer `audio_url` although the docs say
+ * `output_uri`), so every known place is checked.
+ */
+function resultUrl(task: Ai33Task<any>): string {
+  const meta = (task.metadata ?? {}) as Record<string, unknown>;
+  for (const value of [meta.audio_url, meta.output_uri, task.output_uri, meta.url]) {
+    if (typeof value === 'string' && value) return value;
   }
-  return url;
+  throw new Ai33Error(`ai33.pro task ${task.id} finished without a file URL`, { status: 200, body: task });
 }
 
 /**
@@ -170,19 +187,24 @@ export class Ai33 {
     return this._request('/v1/credits', { signal: options.signal });
   }
 
-  /** ai33.pro's health check. */
-  async health(options: { signal?: AbortSignal } = {}): Promise<Record<string, unknown>> {
-    return this._request('/v1/health-check', { signal: options.signal });
-  }
-
   /** Download a finished file (audio, SRT, JSON) as bytes. */
   async download(url: string, options: { signal?: AbortSignal; timeoutMs?: number } = {}): Promise<Uint8Array> {
+    options.signal?.throwIfAborted();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 60_000);
     const onAbort = () => controller.abort();
     options.signal?.addEventListener('abort', onAbort, { once: true });
     try {
-      const response = await this.config.fetch(url, { signal: controller.signal });
+      let response: Response;
+      try {
+        response = await this.config.fetch(url, { signal: controller.signal });
+      } catch (err) {
+        if (options.signal?.aborted) throw options.signal.reason;
+        throw new Ai33Error(
+          controller.signal.aborted ? 'Download timed out' : `Could not download the file: ${(err as Error)?.message ?? err}`,
+          { status: 0, code: controller.signal.aborted ? 'timeout' : 'network_error', cause: err },
+        );
+      }
       if (!response.ok) {
         throw new Ai33Error(`Download failed with status ${response.status}`, { status: response.status });
       }
@@ -204,8 +226,8 @@ export class Tasks extends Resource {
   // request allowance, so they slow down together when it runs low.
   private activeWaits = 0;
 
-  get<M = Record<string, unknown>>(taskId: string, options: { signal?: AbortSignal } = {}): Promise<Ai33Task<M>> {
-    return this.client._request(`/v1/task/${encodeURIComponent(taskId)}`, { signal: options.signal });
+  async get<M = Record<string, unknown>>(taskId: string, options: { signal?: AbortSignal } = {}): Promise<Ai33Task<M>> {
+    return unwrapTask(await this.client._request(`/v1/task/${encodeURIComponent(taskId)}`, { signal: options.signal }));
   }
 
   /** The full text of a task (task details cut the text at 1,000 characters). */
@@ -232,28 +254,44 @@ export class Tasks extends Resource {
     const timeoutMs = options.waitTimeoutMs ?? SPEECH_WAIT_MS;
     const interval = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     const started = Date.now();
+    const timeLeft = () => Math.max(0, timeoutMs - (Date.now() - started));
+    let failedChecks = 0;
+    let lastError: Ai33Error | undefined;
     this.activeWaits++;
     try {
+      if (options.firstCheckDelayMs) await sleep(Math.min(options.firstCheckDelayMs, timeLeft()), options.signal);
       for (let attempt = 0; ; attempt++) {
-        if (Date.now() - started > timeoutMs) throw new Ai33TimeoutError(taskId, timeoutMs);
+        if (Date.now() - started > timeoutMs) {
+          const error = new Ai33TimeoutError(taskId, timeoutMs);
+          if (lastError) (error as Error).cause = lastError;
+          throw error;
+        }
 
         let task: Ai33Task<M>;
         let rateLimit: RateLimit | undefined;
         try {
           // No retry inside the request: this loop already retries.
-          ({ body: task, rateLimit } = await this.client._requestWithLimit<Ai33Task<M>>(
-            `/v1/task/${encodeURIComponent(taskId)}`,
-            { signal: options.signal, retry: false },
-          ));
+          const answer = await this.client._requestWithLimit<unknown>(`/v1/task/${encodeURIComponent(taskId)}`, {
+            signal: options.signal,
+            retry: false,
+          });
+          task = unwrapTask<Ai33Task<M>>(answer.body);
+          rateLimit = answer.rateLimit;
+          failedChecks = 0;
         } catch (err) {
-          // "Too busy" says nothing about the task: ask again shortly.
-          if (!(err instanceof Ai33Error) || !err.isBusy) throw err;
-          await sleep(Math.min(Math.max(err.retryAfterMs ?? 0, BUSY_POLL_DELAY_MS), MAX_PACED_DELAY_MS), options.signal);
+          // A busy, failing or unreachable status check says nothing about the
+          // task, which keeps running on ai33.pro: ask again after a pause that
+          // grows while the checks keep failing.
+          if (!(err instanceof Ai33Error) || !err.isTransient) throw err;
+          lastError = err;
+          failedChecks++;
+          const backoff = Math.min(BUSY_POLL_DELAY_MS * 2 ** Math.min(failedChecks - 1, 4), MAX_PACED_DELAY_MS);
+          await sleep(Math.min(Math.max(err.retryAfterMs ?? 0, backoff), MAX_PACED_DELAY_MS, timeLeft() + 1), options.signal);
           continue;
         }
 
         if (task.status === 'done') return task;
-        if (task.status === 'error') throw new Ai33TaskError(task as Ai33Task);
+        if (FAILED_STATUSES.has(String(task.status))) throw new Ai33TaskError(task as Ai33Task);
         options.onProgress?.(task as Ai33Task);
 
         let delay = FIRST_POLL_DELAYS_MS[attempt] ?? interval;
@@ -289,8 +327,8 @@ export class TextToSpeech extends Resource {
   /** Make speech and wait for it. Returns the link to the finished audio. */
   async generate(params: TextToSpeechParams & WaitOptions): Promise<FinishedAudio> {
     const { taskId } = await this.create(params);
-    const task = await this.client.tasks.wait<AudioMetadata>(taskId, { pollIntervalMs: SPEECH_POLL_INTERVAL_MS, ...params });
-    return { taskId, task, creditCost: task.credit_cost, audioUrl: requireUrl(task.metadata?.audio_url, taskId, 'an audio_url') };
+    const task = await this.client.tasks.wait<AudioMetadata>(taskId, { firstCheckDelayMs: FIRST_CHECK_MS, pollIntervalMs: SPEECH_POLL_INTERVAL_MS, ...params });
+    return { taskId, task, creditCost: task.credit_cost, audioUrl: resultUrl(task) };
   }
 }
 
@@ -312,8 +350,8 @@ export class Dialogue extends Resource {
 
   async generate(params: DialogueParams & WaitOptions): Promise<FinishedAudio> {
     const { taskId } = await this.create(params);
-    const task = await this.client.tasks.wait<AudioMetadata>(taskId, { waitTimeoutMs: LONG_WAIT_MS, ...params });
-    return { taskId, task, creditCost: task.credit_cost, audioUrl: requireUrl(task.metadata?.audio_url, taskId, 'an audio_url') };
+    const task = await this.client.tasks.wait<AudioMetadata>(taskId, { firstCheckDelayMs: FIRST_CHECK_MS, waitTimeoutMs: LONG_WAIT_MS, ...params });
+    return { taskId, task, creditCost: task.credit_cost, audioUrl: resultUrl(task) };
   }
 }
 
@@ -426,8 +464,8 @@ export class SoundEffects extends Resource {
 
   async generate(params: SoundEffectParams & WaitOptions): Promise<FinishedAudio<SoundEffectMetadata>> {
     const { taskId } = await this.create(params);
-    const task = await this.client.tasks.wait<SoundEffectMetadata>(taskId, params);
-    return { taskId, task, creditCost: task.credit_cost, audioUrl: requireUrl(task.metadata?.output_uri, taskId, 'an output_uri') };
+    const task = await this.client.tasks.wait<SoundEffectMetadata>(taskId, { firstCheckDelayMs: FIRST_CHECK_MS, ...params });
+    return { taskId, task, creditCost: task.credit_cost, audioUrl: resultUrl(task) };
   }
 }
 
@@ -441,7 +479,7 @@ export class SpeechToText extends Resource {
 
   async generate(params: SpeechToTextParams & WaitOptions): Promise<FinishedTask<SpeechToTextMetadata> & { jsonUrl?: string; srtUrl?: string }> {
     const { taskId } = await this.create(params);
-    const task = await this.client.tasks.wait<SpeechToTextMetadata>(taskId, { waitTimeoutMs: LONG_WAIT_MS, ...params });
+    const task = await this.client.tasks.wait<SpeechToTextMetadata>(taskId, { firstCheckDelayMs: FIRST_CHECK_MS, waitTimeoutMs: LONG_WAIT_MS, ...params });
     return { taskId, task, creditCost: task.credit_cost, jsonUrl: task.metadata?.json_url, srtUrl: task.metadata?.srt_url };
   }
 }
@@ -462,8 +500,8 @@ export class VoiceChanger extends Resource {
 
   async generate(params: VoiceChangerParams & WaitOptions): Promise<FinishedAudio> {
     const { taskId } = await this.create(params);
-    const task = await this.client.tasks.wait<AudioMetadata>(taskId, { waitTimeoutMs: LONG_WAIT_MS, ...params });
-    return { taskId, task, creditCost: task.credit_cost, audioUrl: requireUrl(task.metadata?.audio_url, taskId, 'an audio_url') };
+    const task = await this.client.tasks.wait<AudioMetadata>(taskId, { firstCheckDelayMs: FIRST_CHECK_MS, waitTimeoutMs: LONG_WAIT_MS, ...params });
+    return { taskId, task, creditCost: task.credit_cost, audioUrl: resultUrl(task) };
   }
 }
 
@@ -477,9 +515,8 @@ export class VoiceIsolate extends Resource {
 
   async generate(params: VoiceIsolateParams & WaitOptions): Promise<FinishedAudio> {
     const { taskId } = await this.create(params);
-    const task = await this.client.tasks.wait<AudioMetadata>(taskId, { waitTimeoutMs: LONG_WAIT_MS, ...params });
-    const url = task.output_uri ?? task.metadata?.audio_url ?? (task.metadata as Record<string, unknown> | undefined)?.output_uri;
-    return { taskId, task, creditCost: task.credit_cost, audioUrl: requireUrl(url, taskId, 'an output_uri') };
+    const task = await this.client.tasks.wait<AudioMetadata>(taskId, { firstCheckDelayMs: FIRST_CHECK_MS, waitTimeoutMs: LONG_WAIT_MS, ...params });
+    return { taskId, task, creditCost: task.credit_cost, audioUrl: resultUrl(task) };
   }
 }
 
@@ -500,12 +537,12 @@ export class Dubbing extends Resource {
 
   async generate(params: DubbingParams & WaitOptions): Promise<FinishedAudio<DubbingMetadata> & { srtUrl?: string; replacementAudioUrl?: string }> {
     const { taskId } = await this.create(params);
-    const task = await this.client.tasks.wait<DubbingMetadata>(taskId, { waitTimeoutMs: LONG_WAIT_MS, pollIntervalMs: 5000, ...params });
+    const task = await this.client.tasks.wait<DubbingMetadata>(taskId, { firstCheckDelayMs: FIRST_CHECK_MS, waitTimeoutMs: LONG_WAIT_MS, pollIntervalMs: 5000, ...params });
     return {
       taskId,
       task,
       creditCost: task.credit_cost,
-      audioUrl: requireUrl(task.metadata?.audio_url, taskId, 'an audio_url'),
+      audioUrl: resultUrl(task),
       srtUrl: task.metadata?.srt_url,
       replacementAudioUrl: task.metadata?.replacement_audio_url,
     };
@@ -532,8 +569,8 @@ export class Music extends Resource {
 
   async generate(params: MusicParams & WaitOptions): Promise<FinishedAudio<MusicMetadata> & { audioUrls: string[] }> {
     const { taskId } = await this.create(params);
-    const task = await this.client.tasks.wait<MusicMetadata>(taskId, { waitTimeoutMs: LONG_WAIT_MS, pollIntervalMs: 5000, ...params });
-    const audioUrl = requireUrl(task.metadata?.audio_url, taskId, 'an audio_url');
+    const task = await this.client.tasks.wait<MusicMetadata>(taskId, { firstCheckDelayMs: FIRST_CHECK_MS, waitTimeoutMs: LONG_WAIT_MS, pollIntervalMs: 5000, ...params });
+    const audioUrl = resultUrl(task);
     return { taskId, task, creditCost: task.credit_cost, audioUrl, audioUrls: task.metadata?.all_audio_urls ?? [audioUrl] };
   }
 }

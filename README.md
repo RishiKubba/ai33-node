@@ -6,6 +6,7 @@ Text to speech, multi-speaker dialogue, voice library, voice cloning, pronunciat
 
 - **Waiting for tasks.** Every ai33.pro job is asynchronous. `generate()` creates the task, polls it and hands back the finished file's URL.
 - **Rate limits.** `429` and `503 server_busy` answers are retried with `Retry-After` and backoff. While polling, a busy answer just means "ask again shortly", and several waits slow down together when the request allowance runs low.
+- **Real answers, not just the docs.** Polling survives ai33.pro's occasional 5xx answers ("task polling temporarily busy") and dropped connections, reads tasks whether or not they are wrapped in `data`, and finds the result link wherever a task type puts it.
 - **Clear errors.** `Ai33Error` (HTTP or `success: false`), `Ai33TaskError` (the task failed) and `Ai33TimeoutError` (it took too long).
 - **No dependencies.** Uses the built-in `fetch`, `FormData` and `Blob` of Node 18+. ESM and CommonJS, with types.
 
@@ -172,7 +173,6 @@ await ai33.music.generate({ mode: 'custom', title: 'Night Drive', lyrics: '[Vers
 
 ```ts
 await ai33.credits();
-await ai33.health();
 await ai33.tasks.get(taskId);
 await ai33.tasks.list({ type: 'tts', limit: 20 });
 await ai33.tasks.fullText(taskId); // task details cut text at 1,000 characters

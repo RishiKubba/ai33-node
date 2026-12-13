@@ -88,6 +88,8 @@ export interface WaitOptions {
   waitTimeoutMs?: number;
   /** Pause between status checks once the first ones are done. */
   pollIntervalMs?: number;
+  /** Wait this long before the first status check. `generate()` sets it; `tasks.wait()` checks at once by default. */
+  firstCheckDelayMs?: number;
   /** Called after every status check that is not finished yet. */
   onProgress?: (task: Ai33Task) => void;
   signal?: AbortSignal;
